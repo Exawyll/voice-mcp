@@ -352,12 +352,6 @@ class _MenuBarController:
         self._last_icon = ""
 
         class _MenuDelegate(NSObject):
-            def initWithController_(self_obj, controller):  # noqa: N805
-                self_obj = AppKit.NSObject.init(self_obj)
-                if self_obj is not None:
-                    self_obj._controller = controller
-                return self_obj
-
             def toggleMode_(self_obj, _sender):  # noqa: N805
                 self_obj._controller.toggle_mode()
 
@@ -367,7 +361,8 @@ class _MenuBarController:
             def quitApp_(self_obj, _sender):  # noqa: N805
                 self_obj._controller.quit()
 
-        self._delegate = _MenuDelegate.alloc().initWithController_(self)
+        self._delegate = _MenuDelegate.alloc().init()
+        self._delegate._controller = self
         self._menu = AppKit.NSMenu.alloc().init()
 
         self._status_menu_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("", None, "")
