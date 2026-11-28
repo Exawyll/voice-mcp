@@ -307,7 +307,9 @@ def install_launchagent(
     log_path: Path = LAUNCHAGENT_LOG_PATH,
 ) -> Path:
     """Écrit le LaunchAgent et le démarre immédiatement via `launchctl`."""
-    executable = Path(sys.executable).resolve().parent / "voice-daemon"
+    executable = Path(sys.executable).parent / "voice-daemon"
+    if not executable.is_file():
+        executable = PROJECT_ROOT / ".venv" / "bin" / "voice-daemon"
     if not executable.is_file():
         raise FileNotFoundError(f"Exécutable voice-daemon introuvable : {executable}")
 
