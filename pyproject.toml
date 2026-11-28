@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "voice-mcp"
+version = "0.1.0"
+description = "Serveur MCP vocal (Gradium STT UE + Phonon TTS local) pour parler aux agents de code"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "mcp>=1.6.0",
+    "gradium",
+    "ptts",
+    "sounddevice>=0.4",
+    "numpy>=1.26",
+    "python-dotenv>=1.0",
+    "pyyaml>=6.0",
+    "truststore>=0.10",
+    "pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
+
+[project.scripts]
+voice-mcp = "voice_mcp.server:main"
+voice-test = "voice_mcp.cli:main"
+voice-daemon = "voice_mcp.daemon:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/voice_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

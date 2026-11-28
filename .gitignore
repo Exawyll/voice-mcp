@@ -1,0 +1,10 @@
+.env
+.env.local
+keywords.local.yaml
+.venv/
+__pycache__/
+*.py[cod]
+*.wav
+*.pcm
+.pytest_cache/
+.DS_Store

@@ -1,0 +1,32 @@
+# Lexique technique générique pour le keyword boosting STT.
+# Ajoutez vos propres termes privés ou métier dans keywords.local.yaml (gitignored).
+keywords:
+  - MCP
+  - Antigravity
+  - Claude
+  - Gradium
+  - Phonon
+  - API
+  - endpoint
+  - SQL
+  - PostgreSQL
+  - Python
+  - TypeScript
+  - Docker
+  - Kubernetes
+  - GitHub
+  - worktree
+  - commit
+  - dry-run
+  - WebSocket
+  - OAuth
+  - Keycloak
+  - JSON
+  - YAML
+  - agent
+  - agents
+  - mission
+  - missions
+  - rapport
+  - autopilot
+  - Jira
