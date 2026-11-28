@@ -135,6 +135,7 @@ uv run voice-daemon --check-permissions
 uv run voice-daemon
 
 # Install and start automatically at macOS login
+# (packages ~/Applications/VoiceMCP.app so Microphone & Accessibility permissions stick cleanly)
 uv run voice-daemon --install-launchagent
 
 # Stop and remove LaunchAgent
@@ -142,6 +143,7 @@ uv run voice-daemon --uninstall-launchagent
 ```
 
 Logs when running via `LaunchAgent`: `~/Library/Logs/voice-mcp-daemon.log`.
+Note: `--install-launchagent` creates `~/Applications/VoiceMCP.app` on macOS so **Microphone** and **Accessibility** permissions apply cleanly to `VoiceMCP` instead of a generic Python binary.
 
 ---
 

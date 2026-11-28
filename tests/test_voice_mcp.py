@@ -15,7 +15,12 @@ from voice_mcp import config as cfg_mod
 from voice_mcp import daemon as daemon_mod
 from voice_mcp import server as srv_mod
 from voice_mcp import state as state_mod
-from voice_mcp.daemon import FnGestureDetector, VoiceDaemon, build_launchagent_plist
+from voice_mcp.daemon import (
+    FnGestureDetector,
+    VoiceDaemon,
+    build_launchagent_plist,
+    build_macos_app_info_plist,
+)
 from voice_mcp.stt import BargeInDetector, TurnDetector, _extract_inactivity_prob
 from voice_mcp.tts import PhononBackend, nettoyer_pour_oral, resoudre_voix_catalogue
 
@@ -328,14 +333,28 @@ def test_update_env_value_preserve_api_key(tmp_path) -> None:
 def test_build_launchagent_plist(tmp_path) -> None:
     import plistlib
 
-    exe = tmp_path / "voice-daemon"
+    exe = tmp_path / "VoiceMCP"
     wd = tmp_path / "repo"
     log = tmp_path / "daemon.log"
-    raw = build_launchagent_plist(exe, wd, log)
+    raw = build_launchagent_plist(exe, wd, log, associated_bundle_id="com.voice-mcp.app")
     parsed = plistlib.loads(raw)
     assert parsed["Label"] == "com.voice-mcp.daemon"
     assert parsed["ProgramArguments"] == [str(exe)]
     assert parsed["WorkingDirectory"] == str(wd)
     assert parsed["RunAtLoad"] is True
     assert parsed["KeepAlive"] is True
+    assert parsed["LimitLoadToSessionType"] == "Aqua"
+    assert parsed["AssociatedBundleIdentifiers"] == ["com.voice-mcp.app"]
     assert parsed["StandardOutPath"] == str(log)
+
+
+def test_build_macos_app_info_plist() -> None:
+    import plistlib
+
+    raw = build_macos_app_info_plist()
+    parsed = plistlib.loads(raw)
+    assert parsed["CFBundleIdentifier"] == "com.voice-mcp.app"
+    assert parsed["CFBundleExecutable"] == "VoiceMCP"
+    assert parsed["LSUIElement"] is True
+    assert isinstance(parsed["NSMicrophoneUsageDescription"], str)
+    assert parsed["NSMicrophoneUsageDescription"]

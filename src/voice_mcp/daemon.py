@@ -16,12 +16,16 @@ import concurrent.futures
 import contextlib
 import ctypes
 import dataclasses
+import hashlib
 import json
 import logging
 import os
 import plistlib
+import shutil
 import subprocess
 import sys
+import sysconfig
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -57,6 +61,9 @@ _MAX_PRECAPTURE_FRAMES = 30  # ~2,4 s max en pré-capture locale sans appel rés
 LAUNCHAGENT_LABEL = "com.voice-mcp.daemon"
 LAUNCHAGENT_PATH = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHAGENT_LABEL}.plist"
 LAUNCHAGENT_LOG_PATH = Path.home() / "Library" / "Logs" / "voice-mcp-daemon.log"
+APP_BUNDLE_NAME = "VoiceMCP"
+APP_BUNDLE_ID = "com.voice-mcp.app"
+APP_BUNDLE_PATH = Path.home() / "Applications" / f"{APP_BUNDLE_NAME}.app"
 MENUBAR_VOICES = ("Noémie", "Tiphaine", "Hélène", "Maëlys", "Arnaud", "Marius", "Augustin")
 
 
@@ -279,43 +286,309 @@ def check_macos_permissions() -> dict[str, object]:
     }
 
 
+def build_macos_app_info_plist(
+    bundle_id: str = APP_BUNDLE_ID,
+    app_name: str = APP_BUNDLE_NAME,
+) -> bytes:
+    """Génère le fichier `Info.plist` du bundle natif macOS (micro + barre de menus sans Dock)."""
+    payload = {
+        "CFBundleName": app_name,
+        "CFBundleDisplayName": app_name,
+        "CFBundleIdentifier": bundle_id,
+        "CFBundleExecutable": app_name,
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": "0.1.0",
+        "CFBundleVersion": "1",
+        "LSUIElement": True,
+        "NSHighResolutionCapable": True,
+        "NSMicrophoneUsageDescription": (
+            "VoiceMCP utilise le microphone pour la dictée vocale (touche Fn) "
+            "et l'échange oral avec vos agents."
+        ),
+    }
+    return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True)
+
+
+def _find_python_embed_flags() -> tuple[str, list[str]] | None:
+    """Résout le dossier d'en-têtes et la bibliothèque Python à lier dans le lanceur natif."""
+    include_dir = sysconfig.get_config_var("INCLUDEPY")
+    if not include_dir or not (Path(include_dir) / "Python.h").is_file():
+        return None
+
+    candidates: list[Path] = []
+    fw_prefix = sysconfig.get_config_var("PYTHONFRAMEWORKPREFIX")
+    ld_library = sysconfig.get_config_var("LDLIBRARY")
+    libdir = sysconfig.get_config_var("LIBDIR")
+    version = sysconfig.get_config_var("VERSION")
+
+    if fw_prefix and ld_library:
+        candidates.append(Path(fw_prefix) / ld_library)
+    if libdir and ld_library:
+        candidates.append(Path(libdir) / ld_library)
+    if libdir and version:
+        candidates.append(Path(libdir) / f"libpython{version}.dylib")
+
+    for lib_path in candidates:
+        if lib_path.is_file():
+            return str(include_dir), [str(lib_path)]
+    return None
+
+
+def _render_app_launcher_source(venv_python: Path, workdir: Path) -> str:
+    """Génère le source Objective-C embarquant Python 3.12 dans un `.app` macOS natif."""
+    venv_literal = json.dumps(str(venv_python))
+    workdir_literal = json.dumps(str(workdir))
+    return f"""#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+#import <AVFoundation/AVFoundation.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <Foundation/Foundation.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static const char *VENV_PYTHON = {venv_literal};
+static const char *WORKDIR = {workdir_literal};
+
+static int should_skip_prompts(int argc, char *argv[]) {{
+    for (int i = 1; i < argc; i++) {{
+        if (strcmp(argv[i], "--check-permissions") == 0 ||
+            strcmp(argv[i], "--help") == 0 ||
+            strcmp(argv[i], "-h") == 0 ||
+            strcmp(argv[i], "--install-launchagent") == 0 ||
+            strcmp(argv[i], "--uninstall-launchagent") == 0) {{
+            return 1;
+        }}
+    }}
+    return 0;
+}}
+
+static void ensure_microphone_access(void) {{
+    AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+    if (status == AVAuthorizationStatusNotDetermined) {{
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block BOOL granted = NO;
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL ok) {{
+            granted = ok;
+            dispatch_semaphore_signal(sem);
+        }}];
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC));
+        fprintf(
+            stderr,
+            "VoiceMCP: autorisation microphone %s.\\n",
+            granted ? "accordée" : "refusée"
+        );
+    }} else if (status == AVAuthorizationStatusDenied || status == AVAuthorizationStatusRestricted) {{
+        fprintf(
+            stderr,
+            "⚠️  VoiceMCP: accès Microphone refusé (Réglages Système > Confidentialité > Micro).\\n"
+        );
+    }}
+}}
+
+static void ensure_accessibility_prompt(void) {{
+    if (!AXIsProcessTrusted()) {{
+        NSDictionary *opts = @{{(__bridge id)kAXTrustedCheckOptionPrompt: @YES}};
+        AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+    }}
+}}
+
+int main(int argc, char *argv[]) {{
+    if (chdir(WORKDIR) != 0) {{
+        perror("VoiceMCP chdir");
+    }}
+
+    if (!should_skip_prompts(argc, argv)) {{
+        @autoreleasepool {{
+            ensure_microphone_access();
+            ensure_accessibility_prompt();
+        }}
+    }}
+
+    PyConfig config;
+    PyConfig_InitPythonConfig(&config);
+
+    PyStatus status = PyConfig_SetBytesString(&config, &config.program_name, VENV_PYTHON);
+    if (PyStatus_Exception(status)) {{
+        PyConfig_Clear(&config);
+        Py_ExitStatusException(status);
+    }}
+
+    int py_argc = argc + 2;
+    char **py_argv = (char **)calloc((size_t)py_argc, sizeof(char *));
+    if (py_argv == NULL) {{
+        PyConfig_Clear(&config);
+        return 1;
+    }}
+    py_argv[0] = (char *)VENV_PYTHON;
+    py_argv[1] = (char *)"-m";
+    py_argv[2] = (char *)"voice_mcp.daemon";
+    for (int i = 1; i < argc; i++) {{
+        py_argv[i + 2] = argv[i];
+    }}
+
+    status = PyConfig_SetBytesArgv(&config, py_argc, py_argv);
+    if (PyStatus_Exception(status)) {{
+        free(py_argv);
+        PyConfig_Clear(&config);
+        Py_ExitStatusException(status);
+    }}
+
+    status = Py_InitializeFromConfig(&config);
+    PyConfig_Clear(&config);
+    if (PyStatus_Exception(status)) {{
+        free(py_argv);
+        Py_ExitStatusException(status);
+    }}
+
+    int rc = Py_RunMain();
+    free(py_argv);
+    return rc;
+}}
+"""
+
+
+def build_macos_app_bundle(
+    app_path: Path = APP_BUNDLE_PATH,
+    *,
+    workdir: Path = PROJECT_ROOT,
+    venv_python: Path | None = None,
+    force_rebuild: bool = False,
+) -> Path | None:
+    """Compile un bundle natif `VoiceMCP.app` portant les permissions TCC macOS."""
+    if sys.platform != "darwin":
+        return None
+    if venv_python is None:
+        candidate = workdir / ".venv" / "bin" / "python3"
+        venv_python = candidate if candidate.exists() else Path(sys.executable)
+
+    clang_bin = shutil.which("clang")
+    embed_flags = _find_python_embed_flags()
+    if clang_bin is None or embed_flags is None:
+        return None
+
+    include_dir, link_libs = embed_flags
+    app_name = app_path.stem or APP_BUNDLE_NAME
+    contents_dir = app_path / "Contents"
+    macos_dir = contents_dir / "MacOS"
+    resources_dir = contents_dir / "Resources"
+    binary_path = macos_dir / app_name
+    stamp_path = resources_dir / "build.sha256"
+
+    info_plist_bytes = build_macos_app_info_plist(APP_BUNDLE_ID, app_name)
+    source = _render_app_launcher_source(venv_python, workdir)
+    stamp = hashlib.sha256(source.encode("utf-8") + info_plist_bytes).hexdigest()
+
+    if (
+        not force_rebuild
+        and binary_path.is_file()
+        and stamp_path.is_file()
+        and stamp_path.read_text(encoding="utf-8").strip() == stamp
+    ):
+        return binary_path
+
+    macos_dir.mkdir(parents=True, exist_ok=True)
+    resources_dir.mkdir(parents=True, exist_ok=True)
+    (contents_dir / "Info.plist").write_bytes(info_plist_bytes)
+
+    with tempfile.TemporaryDirectory(prefix="voice_mcp_app_") as tmpdir:
+        src_path = Path(tmpdir) / "main.m"
+        src_path.write_text(source, encoding="utf-8")
+        cmd = [
+            clang_bin,
+            "-fobjc-arc",
+            "-O2",
+            f"-I{include_dir}",
+            str(src_path),
+            *link_libs,
+            "-framework",
+            "Foundation",
+            "-framework",
+            "AVFoundation",
+            "-framework",
+            "ApplicationServices",
+            "-o",
+            str(binary_path),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"Compilation VoiceMCP.app échouée : {res.stderr.strip()}")
+
+    binary_path.chmod(0o755)
+    codesign_bin = shutil.which("codesign")
+    if codesign_bin is not None:
+        res = subprocess.run(
+            [codesign_bin, "--force", "--deep", "--sign", "-", "--identifier", APP_BUNDLE_ID, str(app_path)],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"Signature VoiceMCP.app échouée : {res.stderr.strip()}")
+
+    stamp_path.write_text(stamp + "\n", encoding="utf-8")
+    return binary_path
+
+
 def build_launchagent_plist(
     executable: Path,
     workdir: Path,
     log_path: Path = LAUNCHAGENT_LOG_PATH,
     *,
     label: str = LAUNCHAGENT_LABEL,
+    associated_bundle_id: str | None = None,
 ) -> bytes:
     """Génère le contenu plist d'un LaunchAgent macOS pour démarrer `voice-daemon` à la connexion."""
-    payload = {
+    payload: dict[str, object] = {
         "Label": label,
         "ProgramArguments": [str(executable)],
         "WorkingDirectory": str(workdir),
         "RunAtLoad": True,
         "KeepAlive": True,
+        "LimitLoadToSessionType": "Aqua",
         "StandardOutPath": str(log_path),
         "StandardErrorPath": str(log_path),
         "EnvironmentVariables": {
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         },
     }
+    if associated_bundle_id:
+        payload["AssociatedBundleIdentifiers"] = [associated_bundle_id]
     return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True)
 
 
 def install_launchagent(
     plist_path: Path = LAUNCHAGENT_PATH,
     log_path: Path = LAUNCHAGENT_LOG_PATH,
+    *,
+    use_app_bundle: bool = True,
+    force_rebuild: bool = False,
 ) -> Path:
     """Écrit le LaunchAgent et le démarre immédiatement via `launchctl`."""
-    executable = Path(sys.executable).parent / "voice-daemon"
-    if not executable.is_file():
-        executable = PROJECT_ROOT / ".venv" / "bin" / "voice-daemon"
-    if not executable.is_file():
-        raise FileNotFoundError(f"Exécutable voice-daemon introuvable : {executable}")
+    associated_bundle_id: str | None = None
+    executable: Path | None = None
+    if use_app_bundle:
+        executable = build_macos_app_bundle(force_rebuild=force_rebuild)
+        if executable is not None:
+            associated_bundle_id = APP_BUNDLE_ID
+
+    if executable is None:
+        executable = Path(sys.executable).parent / "voice-daemon"
+        if not executable.is_file():
+            executable = PROJECT_ROOT / ".venv" / "bin" / "voice-daemon"
+        if not executable.is_file():
+            raise FileNotFoundError(f"Exécutable voice-daemon introuvable : {executable}")
 
     plist_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    plist_path.write_bytes(build_launchagent_plist(executable, PROJECT_ROOT, log_path))
+    plist_path.write_bytes(
+        build_launchagent_plist(
+            executable,
+            PROJECT_ROOT,
+            log_path,
+            associated_bundle_id=associated_bundle_id,
+        )
+    )
 
     domain = f"gui/{os.getuid()}"
     subprocess.run(["launchctl", "bootout", domain, str(plist_path)], capture_output=True, text=True)
@@ -663,16 +936,18 @@ class VoiceDaemon:
         require_gradium_key(self.config)
         perms = check_macos_permissions()
         if not perms["event_tap_ok"]:
+            with contextlib.suppress(Exception):
+                Quartz.CGRequestListenEventAccess()
             print(
                 "❌ Permission macOS 'Surveillance de l'entrée' requise pour écouter la touche Fn.\n"
-                "   Réglages Système > Confidentialité et sécurité > Surveillance de l'entrée → activer Terminal / Python.",
+                "   Réglages Système > Confidentialité et sécurité > Surveillance de l'entrée → activer VoiceMCP (ou Terminal / Python).",
                 file=sys.stderr,
             )
             return 1
         if not perms["accessibility_ok"]:
             print(
                 "⚠️  Permission 'Accessibilité' non détectée : le collage automatique (Cmd+V) risque d'être bloqué.\n"
-                "   Réglages Système > Confidentialité et sécurité > Accessibilité → activer Terminal / Python.",
+                "   Réglages Système > Confidentialité et sécurité > Accessibilité → activer VoiceMCP (ou Terminal / Python).",
                 file=sys.stderr,
             )
 
@@ -737,6 +1012,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Démon clavier macOS Fn pour voice-mcp")
     parser.add_argument("--check-permissions", action="store_true", help="Vérifie les permissions macOS et quitte")
     parser.add_argument("--install-launchagent", action="store_true", help="Installe et démarre le LaunchAgent macOS")
+    parser.add_argument("--rebuild-app", action="store_true", help="Recompile ~/Applications/VoiceMCP.app lors de l'installation")
     parser.add_argument("--uninstall-launchagent", action="store_true", help="Arrête et supprime le LaunchAgent macOS")
     parser.add_argument("--no-menubar", action="store_true", help="Désactive l'icône dans la barre de menus macOS")
     parser.add_argument("--hold-ms", type=int, default=200, help="Durée d'appui Fn pour déclencher la dictée (ms)")
@@ -754,8 +1030,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(check_macos_permissions(), ensure_ascii=False, indent=2))
         return 0
     if args.install_launchagent:
-        plist = install_launchagent()
+        plist = install_launchagent(force_rebuild=args.rebuild_app)
         print(f"✅ LaunchAgent installé et démarré : {plist}")
+        if APP_BUNDLE_PATH.exists():
+            print(f"   App macOS : {APP_BUNDLE_PATH}")
         print(f"   Logs : {LAUNCHAGENT_LOG_PATH}")
         return 0
     if args.uninstall_launchagent:
