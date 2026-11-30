@@ -150,8 +150,9 @@ async def dialoguer(
             cleaned, tts_duration, _ = await asyncio.to_thread(tts.speak, message, None, voix)
             return f"Message lu ({tts_duration:.1f}s) : {cleaned}"
 
-        use_barge_in = config.barge_in_enabled if barge_in is None else barge_in
-        if use_barge_in:
+        # La détection micro est décidée dans dialoguer_avec_barge_in (mode auto/on/off) ;
+        # l'interruption par Fn y reste toujours active, sauf barge_in=False explicite.
+        if barge_in is not False:
             tts_duration, result = await dialoguer_avec_barge_in(
                 config,
                 tts,

@@ -358,3 +358,31 @@ def test_build_macos_app_info_plist() -> None:
     assert parsed["LSUIElement"] is True
     assert isinstance(parsed["NSMicrophoneUsageDescription"], str)
     assert parsed["NSMicrophoneUsageDescription"]
+
+
+def test_is_headset_output() -> None:
+    from voice_mcp.config import is_headset_output
+
+    assert is_headset_output("AirPods Pro de Wylliam")
+    assert is_headset_output("External Headphones")
+    assert not is_headset_output("DELL S2721HS")
+    assert not is_headset_output("MacBook Pro Speakers")
+    assert not is_headset_output(None)
+
+
+def test_interrupt_state(tmp_path) -> None:
+    import time
+
+    from voice_mcp.state import interrupt_requested_since, is_speaking, request_interrupt, set_speaking
+
+    sp, it = tmp_path / "speaking.json", tmp_path / "interrupt.json"
+    assert not is_speaking(sp)
+    set_speaking(True, sp)
+    assert is_speaking(sp)
+    set_speaking(False, sp)
+    assert not is_speaking(sp)
+    start = time.time()
+    assert not interrupt_requested_since(start, it)
+    request_interrupt(it)
+    assert interrupt_requested_since(start, it)
+    assert not interrupt_requested_since(time.time() + 5, it)

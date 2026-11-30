@@ -1,6 +1,7 @@
 """Démon clavier macOS pour remplacer Wispr Flow sur la touche Fn.
 
 Gestes :
+- Tap Fn pendant que la voix parle : interrompt la lecture et passe à l'écoute.
 - Maintenir Fn (>= 200 ms) : pré-capture dès l'appui + 250 ms au relâchement, dictée
   push-to-talk en mode 'ecrit' (Open Space), colle au curseur sans appuyer sur Entrée.
 - Double-tap Fn (< 400 ms) : lance directement une écoute vocale ('oral', colle
@@ -41,7 +42,7 @@ from voice_mcp.config import (
     require_gradium_key,
     update_env_value,
 )
-from voice_mcp.state import MODE_ECRIT, MODE_ORAL, get_mode, set_mode
+from voice_mcp.state import MODE_ECRIT, MODE_ORAL, get_mode, is_speaking, request_interrupt, set_mode
 from voice_mcp.stt import (
     BLOCK_SIZE,
     SAMPLE_RATE,
@@ -844,6 +845,9 @@ class VoiceDaemon:
 
         if action in ("short_tap", "cancelled"):
             self._discard_pre_capture()
+            if action == "short_tap" and is_speaking():
+                request_interrupt()
+                logger.info("Tap Fn pendant la lecture -> interruption de la voix")
             return
 
         if action == "hold_start":
