@@ -90,6 +90,7 @@ class VoiceConfig:
     stt_keywords_boost: float = 4.0
     beep_enabled: bool = True
     barge_in_enabled: bool = True
+    barge_in_mode: str = "auto"  # auto | on | off (détection micro uniquement ; Fn interrompt toujours)
     barge_in_rms_threshold: float = 0.012
     barge_in_speech_frames: int = 3
     tts_backend: str = "phonon"
@@ -114,6 +115,8 @@ class VoiceConfig:
             "stt_silence_seconds": self.stt_silence_seconds,
             "stt_max_seconds": self.stt_max_seconds,
             "barge_in_enabled": self.barge_in_enabled,
+            "barge_in_mode": self.barge_in_mode,
+            "barge_in_micro_actif": mic_barge_in_active(self)[0],
             "barge_in_rms_threshold": self.barge_in_rms_threshold,
             "tts_backend": self.tts_backend,
             "phonon_lang": self.phonon_lang,
@@ -151,6 +154,40 @@ def get_default_device_names() -> dict[str, str | None]:
         return {"entree": None, "sortie": None}
 
 
+_HEADSET_HINTS = (
+    "airpods", "headphone", "headset", "casque", "écouteur", "ecouteur", "earbuds", "earpods", "buds",
+)
+
+
+def _parse_barge_in_mode() -> str:
+    mode = (os.environ.get("VOICE_BARGE_IN_MODE") or "auto").strip().lower()
+    if mode not in ("auto", "on", "off"):
+        raise ValueError(f"VOICE_BARGE_IN_MODE invalide : {mode!r} (attendu : auto, on, off)")
+    return mode
+
+
+def is_headset_output(output_name: str | None) -> bool:
+    """True si la sortie par défaut ressemble à un casque/écouteurs (pas d'écho vers le micro)."""
+    name = (output_name or "").lower()
+    return any(hint in name for hint in _HEADSET_HINTS)
+
+
+def mic_barge_in_active(config: VoiceConfig) -> tuple[bool, str]:
+    """Indique si l'interruption par détection micro est active, avec la raison.
+
+    En mode `auto`, elle n'est active que sur casque : avec des enceintes ou un écran, le micro
+    capte la voix de synthèse (écho) et la coupe. L'interruption par la touche Fn reste toujours active.
+    """
+    if not config.barge_in_enabled or config.barge_in_mode == "off":
+        return False, "désactivé par configuration"
+    if config.barge_in_mode == "on":
+        return True, "forcé (VOICE_BARGE_IN_MODE=on)"
+    out_name = get_default_device_names()["sortie"]
+    if is_headset_output(out_name):
+        return True, f"casque détecté ({out_name})"
+    return False, f"sortie non-casque ({out_name}) : risque d'écho, interruption via Fn"
+
+
 def load_config(env_path: Path | None = None, *, override_env: bool = False) -> VoiceConfig:
     """Charge la configuration depuis `.env` (sans écraser les variables sauf si `override_env`)."""
     target_env = env_path if env_path is not None else ENV_PATH
@@ -181,6 +218,7 @@ def load_config(env_path: Path | None = None, *, override_env: bool = False) -> 
         stt_keywords_boost=_parse_float("VOICE_STT_KEYWORDS_BOOST", 4.0),
         beep_enabled=_parse_bool("VOICE_BEEP", True),
         barge_in_enabled=_parse_bool("VOICE_BARGE_IN", True),
+        barge_in_mode=_parse_barge_in_mode(),
         barge_in_rms_threshold=_parse_float("VOICE_BARGE_IN_RMS", 0.012),
         barge_in_speech_frames=_parse_int("VOICE_BARGE_IN_FRAMES", 3),
         tts_backend=tts_backend,

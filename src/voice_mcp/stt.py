@@ -15,7 +15,8 @@ import numpy as np
 import sounddevice as sd
 from gradium.client import GradiumClient
 
-from voice_mcp.config import VoiceConfig, configure_ssl, load_keywords, require_gradium_key
+from voice_mcp.config import VoiceConfig, configure_ssl, load_keywords, mic_barge_in_active, require_gradium_key
+from voice_mcp.state import interrupt_requested_since, set_speaking
 from voice_mcp.tts import TTSEngine, nettoyer_pour_oral
 
 logger = logging.getLogger("voice_mcp.stt")
@@ -482,7 +483,12 @@ async def dialoguer_avec_barge_in(
     )
     ring_buffer: collections.deque[bytes] = collections.deque(maxlen=PRE_ROLL_FRAMES)
     interrupted = False
+    interrupted_by_key = False
     tts_duration_s = 0.0
+    mic_active, mic_reason = mic_barge_in_active(config)
+    logger.info("Barge-in micro %s : %s", "actif" if mic_active else "inactif", mic_reason)
+    speak_start_wall = time.time()
+    set_speaking(True)
 
     def _mic_callback(indata: np.ndarray, _frames: int, _time_info: object, status: sd.CallbackFlags) -> None:
         if status:
@@ -512,7 +518,13 @@ async def dialoguer_avec_barge_in(
                 if chunk is None:
                     break
                 ring_buffer.append(chunk)
-                if (time.monotonic() - phase1_start) < barge_in_grace_s:
+                if interrupt_requested_since(speak_start_wall):
+                    logger.info("Interruption par touche Fn : arrêt du TTS")
+                    stop_tts.set()
+                    interrupted = True
+                    interrupted_by_key = True
+                    break
+                if not mic_active or (time.monotonic() - phase1_start) < barge_in_grace_s:
                     continue
                 if barge_in.feed(chunk):
                     logger.info("Barge-in détecté : interruption du TTS")
@@ -521,8 +533,11 @@ async def dialoguer_avec_barge_in(
                     break
 
             if interrupted:
-                prefill = list(ring_buffer)
+                # Interruption par Fn : le buffer ne contient que l'écho du TTS, on le jette.
+                prefill = [] if interrupted_by_key else list(ring_buffer)
                 ring_buffer.clear()
+                while interrupted_by_key and not audio_queue.empty():
+                    audio_queue.get_nowait()
                 # Laisser le thread TTS finir son abort() en tâche de fond sans bloquer la capture.
             else:
                 _, tts_duration_s, _ = await tts_task
@@ -543,9 +558,10 @@ async def dialoguer_avec_barge_in(
                 extra_keywords=extra_keywords,
                 on_partial=on_partial,
                 debug_vad=debug_vad,
-                initial_speech=interrupted,
+                initial_speech=interrupted and not interrupted_by_key,
             )
     finally:
+        set_speaking(False)
         stop_tts.set()
         if not tts_task.done():
             with contextlib.suppress(Exception):
